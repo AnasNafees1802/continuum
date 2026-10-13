@@ -10,7 +10,7 @@
     guard                              stop hook: one gentle "you didn't save" nudge per session
     import [--from auto|git|claude|codex|gemini]   reconstruct a missed handoff (+ always a git view)
     save [--agent NAME]                stamp manifest.json at end of a handoff
-    compact                            rotate old JOURNAL entries into .aicontext/archive/
+    compact                            bound active history; archive complete old entries
     status | doctor                    health + cross-agent drift/gap report
 
   Uses only built-in PowerShell (ConvertFrom/To-Json, Get-Date, git) - no dependencies. ASCII-only for PS 5.1.
@@ -61,11 +61,17 @@ function Git-DirtySum {
   # Status alone misses new edits to a file that was already dirty at catch-up.
   if (-not (Git-Sha $r)) { return '' }
   $parts = @((Git-Text $r @('status', '--porcelain', '--', '.', ':(exclude).aicontext')),
-    (Git-Text $r @('diff', '--no-ext-diff', '--no-textconv', '--binary', '--', '.', ':(exclude).aicontext')),
-    (Git-Text $r @('diff', '--cached', '--no-ext-diff', '--no-textconv', '--binary', '--', '.', ':(exclude).aicontext')))
-  $untracked = (Git-Text $r @('ls-files', '--others', '--exclude-standard', '-z', '--', '.', ':(exclude).aicontext')).TrimEnd("`r", "`n")
-  foreach ($f in ($untracked -split "`0")) {
-    if ($f) { $parts += ($f + "`0"); $parts += (Git-Text $r @('hash-object', '--no-filters', '--', $f)) }
+    (Git-Text $r @('diff', '--raw', '--no-abbrev', '--no-ext-diff', '--no-textconv', '--', '.', ':(exclude).aicontext')),
+    (Git-Text $r @('diff', '--cached', '--raw', '--no-abbrev', '--no-ext-diff', '--no-textconv', '--', '.', ':(exclude).aicontext')))
+  $changed = (Git-Text $r @('diff', '--name-only', '-z', '--no-ext-diff', '--no-textconv', '--', '.', ':(exclude).aicontext')).TrimEnd("`r", "`n")
+  $changed += (Git-Text $r @('ls-files', '--others', '--exclude-standard', '-z', '--', '.', ':(exclude).aicontext')).TrimEnd("`r", "`n")
+  foreach ($f in ($changed -split "`0")) {
+    if ($f) {
+      $parts += ($f + "`0")
+      $full = Join-Path $r $f
+      if (Test-Path -LiteralPath $full -PathType Leaf) { $parts += (Git-Text $r @('hash-object', '--no-filters', '--', $f)) }
+      else { $parts += "DELETED`n" }
+    }
   }
   # Match Bash's `git hash-object --stdin` byte for byte, including the Git blob header.
   # SHA-1 is a compatibility checksum here, never an authentication or password hash.
@@ -254,24 +260,80 @@ function Bound-Context {
   }
   return $sb.ToString().TrimEnd()
 }
+function Query-Tokens {
+  param([string]$query)
+  if (-not $query) { return @() }
+  $stop = @('about','after','again','also','and','are','before','but','for','from','have','into','not','the','this','that','then','with','your')
+  return @([regex]::Matches($query.ToLowerInvariant(), '[a-z0-9][a-z0-9_./-]{2,}') | ForEach-Object { $_.Value } | Where-Object { $stop -notcontains $_ } | Select-Object -Unique)
+}
+function Entry-Blocks {
+  param([string]$path)
+  if (-not (Test-Path $path)) { return @() }
+  $text = Get-Content $path -Raw -Encoding UTF8
+  if (-not $text) { return @() }
+  return @([regex]::Matches($text, '(?ms)^## .+?(?=^## |\z)') | ForEach-Object { $_.Value.TrimEnd() })
+}
+function Relevant-History {
+  param($r, [string]$query)
+  $tokens = @(Query-Tokens $query); if ($tokens.Count -eq 0) { return '' }
+  $paths = @((Join-Path $r '.aicontext\DECISIONS.md'), (Join-Path $r '.aicontext\JOURNAL.md'), (Join-Path $r '.aicontext\TASKS.md'))
+  $spec = Join-Path $r '.aicontext\spec'
+  if (Test-Path $spec) { $paths += @(Get-ChildItem $spec -Recurse -Filter '*.md' -File | Sort-Object FullName | ForEach-Object FullName) }
+  $archive = Join-Path $r '.aicontext\archive'
+  if (Test-Path $archive) { $paths += @(Get-ChildItem $archive -Filter '*.md' -File | Sort-Object Name -Descending | ForEach-Object FullName) }
+  $ranked = @(); $seen = @{}; $order = 0
+  foreach ($path in $paths) {
+    foreach ($entry in (Entry-Blocks $path)) {
+      $key = Sha256-Hex $entry; if ($seen.ContainsKey($key)) { continue }; $seen[$key] = $true
+      $lower = $entry.ToLowerInvariant(); $score = 0
+      foreach ($token in $tokens) { if ($lower.Contains($token)) { $score++ } }
+      if ($score -gt 0) { $order++; $ranked += [pscustomobject]@{ Score = $score; Order = $order; Text = $entry; Source = $path } }
+    }
+  }
+  $picked = @($ranked | Sort-Object @{Expression='Score';Descending=$true}, @{Expression='Order';Descending=$false} | Select-Object -First 5)
+  if ($picked.Count -eq 0) { return "No journal or decision entry matched query: $query" }
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($item in $picked) {
+    $rel = $item.Source.Substring($r.Length).TrimStart('\','/') -replace '\\','/'
+    [void]$sb.AppendLine("[source: $rel; keyword score: $($item.Score)]")
+    [void]$sb.AppendLine($item.Text); [void]$sb.AppendLine('')
+  }
+  return (Bound-Context $sb.ToString() 8000 '.aicontext history and archive files')
+}
 function Build-MemoryBlock {
+  param([string]$query = '')
   $mf = Mem-File
   if (-not (Test-Path $mf)) { return '' }
   $mem = @(Get-Content $mf -Encoding UTF8 | Where-Object { $_ -match '^- ' })
   if ($mem.Count -eq 0) { return '' }
+  $tokens = @(Query-Tokens $query); $selected = @(); $omitted = 0
+  foreach ($line in $mem) {
+    $parts = $line -split '\|', 5
+    if ($parts.Count -lt 5) { continue }
+    $scope = $parts[1].Trim(); $haystack = ($scope + ' ' + $parts[4]).ToLowerInvariant()
+    $include = (-not $query) -or ($scope -eq 'global')
+    if (-not $include) {
+      $matches = 0; $scopeMatch = $false
+      foreach ($token in $tokens) { if ($token -eq $scope.ToLowerInvariant()) { $scopeMatch = $true }; if ($haystack.Contains($token)) { $matches++ } }
+      $required = if ($tokens.Count -gt 1) { 2 } else { 1 }
+      $include = $scopeMatch -or $matches -ge $required
+    }
+    if ($include) { $selected += $line } else { $omitted++ }
+  }
   $sb = New-Object System.Text.StringBuilder
   [void]$sb.AppendLine('----- GLOBAL MEMORY (the user''s durable, cross-project preferences - apply them here) -----')
-  foreach ($line in $mem) {
+  foreach ($line in $selected) {
     $parts = $line -split '\|', 5   # "- <id> | <scope> | <src> | <date> | <text>"
     if ($parts.Count -ge 5) { [void]$sb.AppendLine('- [' + $parts[1].Trim() + '] ' + $parts[4].Trim()) }
   }
+  if ($omitted -gt 0) { [void]$sb.AppendLine("[$omitted unrelated scoped preference(s) omitted; run 'continuum memory' for all.]") }
   [void]$sb.Append("(Apply these across every project. When the user states a NEW durable, cross-project preference - a like/dislike, a default tool, a naming convention - capture it with the CONTINUUM CLI shown at the top of this context, appending:  remember ""<preference>"" [--scope <area>]. Ask first before storing anything sensitive; do not store project secrets.)")
   return (Bound-Context $sb.ToString() 4000 'continuum memory')
 }
 
 # --- catch-up (unified JSON additionalContext) -----------------------------
 function Build-CatchupBody {
-  param($r)
+  param($r, [string]$query = '')
   $sb = New-Object System.Text.StringBuilder
   [void]$sb.AppendLine('Continuum session context - give the user a 3-5 line catch-up from this before doing anything else.')
   $drift = Drift-Line $r; $gap = Gap-Detected $r; $vf = Verify-Line $r
@@ -304,6 +366,15 @@ function Build-CatchupBody {
   $tasks = New-Object System.Text.StringBuilder
   foreach ($line in (Get-Content (Join-Path $r '.aicontext\TASKS.md') -Encoding UTF8)) { if ($line -match '^##\s+.*[Ii]n progress') { $f = $true; continue }; if ($line -match '^## ') { $f = $false }; if ($f) { [void]$tasks.AppendLine($line) } }
   [void]$sb.AppendLine((Bound-Context $tasks.ToString() 3000 '.aicontext/TASKS.md'))
+  [void]$sb.AppendLine('')
+  [void]$sb.AppendLine('----- DECISIONS.md (newest entries) -----')
+  $decisions = ((Entry-Blocks (Join-Path $r '.aicontext\DECISIONS.md')) | Select-Object -First 2) -join "`n`n"
+  [void]$sb.AppendLine((Bound-Context $decisions 4000 '.aicontext/DECISIONS.md'))
+  if ($query) {
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine("----- RELEVANT HISTORY (query: $query) -----")
+    [void]$sb.AppendLine((Relevant-History $r $query))
+  }
   if (Get-ChildItem (Join-Path $r '.aicontext\spec') -Filter *.md -ErrorAction SilentlyContinue) {
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('SPEC: structured project context is available (features / data models / business rules / test cases / design tokens). Pull it when building a feature - run ''continuum spec'' or call the continuum_spec MCP tool. Not dumped here to keep this brief.')
@@ -414,26 +485,68 @@ function Cmd-Save {
   Cmd-Compact $r $true
 }
 
+function Prepend-Archive {
+  param([string]$archiveFile, [string]$content)
+  if (-not $content) { return }
+  $enc = New-Object System.Text.UTF8Encoding($false)
+  $previous = if (Test-Path $archiveFile) { [System.IO.File]::ReadAllText($archiveFile, $enc).TrimStart() } else { '' }
+  $combined = $content.TrimEnd() + "`n"
+  if ($previous) { $combined += "`n" + $previous.TrimEnd() + "`n" }
+  Write-Text-Atomic $archiveFile $combined
+}
+function Rotate-HeadingFile {
+  param([string]$path, [int]$keep, [int64]$maxBytes, [int]$minKeep, [string]$archiveFile)
+  if (-not (Test-Path $path)) { return 0 }
+  $lines = @(Get-Content $path -Encoding UTF8)
+  $headers = @(); for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## ') { $headers += $i } }
+  $target = [Math]::Min($headers.Count, $keep)
+  while ($target -gt $minKeep) {
+    $end = if ($target -lt $headers.Count) { $headers[$target] } else { $lines.Count }
+    $candidate = if ($end -gt 0) { ($lines[0..($end - 1)] -join "`n") + "`n" } else { '' }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($candidate) -le $maxBytes) { break }
+    $target--
+  }
+  if ($headers.Count -le $target) { return 0 }
+  $cut = $headers[$target]
+  $kept = if ($cut -gt 0) { $lines[0..($cut - 1)] } else { @() }
+  $archived = "## Completed tasks`n" + ($lines[$cut..($lines.Count - 1)] -join "`n")
+  Prepend-Archive $archiveFile $archived
+  Write-Text-Atomic $path (($kept -join "`n").TrimEnd() + "`n")
+  return ($headers.Count - $target)
+}
+function Rotate-DoneTasks {
+  param([string]$path, [int]$keep, [string]$archiveFile)
+  if (-not (Test-Path $path)) { return 0 }
+  $lines = @(Get-Content $path -Encoding UTF8)
+  $done = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^##\s+.*Done') { $done = $i; break } }
+  if ($done -lt 0) { return 0 }
+  $items = @(); for ($i = $done + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^- \[[xX]\] ') { $items += $i } }
+  if ($items.Count -le $keep) { return 0 }
+  $cut = $items[$keep]
+  $kept = if ($cut -gt 0) { $lines[0..($cut - 1)] } else { @() }
+  $archived = $lines[$cut..($lines.Count - 1)] -join "`n"
+  Prepend-Archive $archiveFile $archived
+  Write-Text-Atomic $path (($kept -join "`n").TrimEnd() + "`n")
+  return ($items.Count - $keep)
+}
 function Cmd-Compact {
   param($r, $quiet = $false)
   $j = Join-Path $r '.aicontext\JOURNAL.md'
   if (-not (Test-Path $j)) { return }
-  $keep = 20
   $md = Marker-Dir $r
-  if (Test-Path $md) { Get-ChildItem $md -Filter *.env -File | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue }
-  $lines = Get-Content $j -Encoding UTF8   # MUST be UTF-8: PS 5.1 default (cp1252) mangles em dashes/emoji on rewrite
-  $headerIdx = @(); for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## ') { $headerIdx += $i } }
-  if ($headerIdx.Count -le $keep) { if (-not $quiet) { Write-Output "continuum: JOURNAL has $($headerIdx.Count) entries (<= $keep) - no rotation needed." }; return }
-  $cut = $headerIdx[$keep]
-  $keepLines = $lines[0..($cut - 1)]; $archLines = $lines[$cut..($lines.Count - 1)]
+  if (Test-Path $md) {
+    Get-ChildItem $md -File | Where-Object { $_.Name -match '\.env(\.tmp\..+)?$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
   $archive = Join-Path $r '.aicontext\archive'
   if (-not (Test-Path $archive)) { New-Item -ItemType Directory -Force -Path $archive | Out-Null }
-  $af = Join-Path $archive ("JOURNAL-" + (Get-Date -Format yyyy) + ".md")
-  $enc = New-Object System.Text.UTF8Encoding($false)
-  $prev = if (Test-Path $af) { [System.IO.File]::ReadAllText($af, $enc) } else { '' }
-  [System.IO.File]::WriteAllText($af, ($prev + ($archLines -join "`n") + "`n"), $enc)
-  Write-Text-Atomic $j (($keepLines -join "`n") + "`n")
-  if (-not $quiet) { Write-Output "continuum: rotated old JOURNAL entries into archive/JOURNAL-$(Get-Date -Format yyyy).md (kept newest $keep)." }
+  $period = Get-Date -Format yyyy-MM
+  $jr = Rotate-HeadingFile $j 20 131072 3 (Join-Path $archive "JOURNAL-$period.md")
+  $dr = Rotate-HeadingFile (Join-Path $r '.aicontext\DECISIONS.md') 100 524288 10 (Join-Path $archive "DECISIONS-$period.md")
+  $tr = Rotate-DoneTasks (Join-Path $r '.aicontext\TASKS.md') 50 (Join-Path $archive "TASKS-DONE-$period.md")
+  if (-not $quiet) {
+    if (($jr + $dr + $tr) -eq 0) { Write-Output 'continuum: active ledger is within limits - no rotation needed.' }
+    else { Write-Output "continuum: archived $jr journal, $dr decision, and $tr completed-task entries (active limits: 20/100/50; journal 128 KiB; decisions 512 KiB)." }
+  }
 }
 
 # --- import (multi-source) -------------------------------------------------
@@ -586,6 +699,17 @@ function Cmd-Doctor {
   Write-Output "  ledger: $r\.aicontext"
   foreach ($f in 'STATE.md', 'TASKS.md', 'DECISIONS.md', 'JOURNAL.md', 'manifest.json', 'PROTOCOL.md') { if (Test-Path (Join-Path $r ".aicontext\$f")) { Write-Output "  ok $f" } else { Write-Output "  X  $f MISSING"; $ok = $false } }
   try { Get-Content (Join-Path $r '.aicontext\manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json | Out-Null; Write-Output '  ok manifest.json parses' } catch { Write-Output '  X  manifest.json invalid JSON'; $ok = $false }
+  Write-Output '  active ledger size:'
+  foreach ($pair in @(@('STATE.md',65536), @('TASKS.md',131072), @('DECISIONS.md',524288), @('JOURNAL.md',131072))) {
+    $p = Join-Path $r ('.aicontext\' + $pair[0]); if (-not (Test-Path $p)) { continue }
+    $bytes = (Get-Item $p).Length; $label = if ($bytes -gt [int64]$pair[1]) { 'WARN' } else { 'ok' }
+    Write-Output ("    $label " + $pair[0] + " = $bytes bytes")
+  }
+  $stale = 0; $md = Marker-Dir $r
+  if (Test-Path $md) { $stale = @(Get-ChildItem $md -File | Where-Object { $_.Name -match '\.env(\.tmp\..+)?$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) }).Count }
+  if ($stale -gt 0) { Write-Output "    WARN $stale stale session marker(s); run 'continuum compact' to remove them." }
+  $memCount = if (Test-Path (Mem-File)) { @(Get-Content (Mem-File) -Encoding UTF8 | Where-Object { $_ -match '^- ' }).Count } else { 0 }
+  if ($memCount -gt 50) { Write-Output "    WARN global memory has $memCount entries; use 'context --query <work>' for focused delivery." }
   Write-Output '  hooks wired in:'
   $any = $false
   $u = $env:USERPROFILE
@@ -717,13 +841,15 @@ function Cmd-Spec {
 # NO stdin, NO session marker, NO auto-update. Single source of truth for the MCP server + manual use.
 function Cmd-Context {
   param($r)
-  $mblock = Build-MemoryBlock
+  $query = ((Arg-Val '--query' '') -replace '\s+', ' ').Trim()
+  if ($query.Length -gt 1024) { throw 'continuum: context query exceeds 1024 characters' }
+  $mblock = Build-MemoryBlock $query
   if ($mblock) { Write-Output $mblock; Write-Output '' }
-  if ($r) { Write-Output (Build-CatchupBody $r) }
+  if ($r) { Write-Output (Build-CatchupBody $r $query) }
   elseif (-not $mblock) { Write-Output 'continuum: no .aicontext/ ledger here and no global memory yet.' }
 }
 
-function Usage { Write-Output 'Continuum helper - commands: catch-up precompact guard import save verify compact status context doctor remember forget memory spec self-update' }
+function Usage { Write-Output 'Continuum helper - commands: catch-up precompact guard import save verify compact status context [--query TEXT] doctor remember forget memory spec self-update' }
 
 # --- dispatch --------------------------------------------------------------
 $script:CurTranscript = Stdin-Transcript

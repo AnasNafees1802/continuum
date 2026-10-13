@@ -3,6 +3,28 @@
 All notable changes to Continuum are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.6.0] - 2026-10-13
+
+### Added
+- Query-aware context retrieval in both native helpers and `continuum_catchup`: search current tasks,
+  specs, decisions, journals, and archived entries by task, subsystem, symbol, or file path. Results stay bounded,
+  show their source, and use deterministic keyword scoring.
+- Recursive focused recall under `.aicontext/spec/`, so large repositories can split supporting context
+  by area while keeping the five standard top-level spec files.
+- Focused global-memory delivery for queried context. Global entries remain; unrelated scoped entries
+  are omitted with a pointer to the complete memory store.
+- `doctor` reports active-ledger byte sizes, stale session markers, and unusually large memory stores.
+
+### Changed
+- `compact` now bounds active history at 20 journal entries, 100 decisions, and 50 completed tasks.
+  Journal and decision files also use 128 KiB and 512 KiB ceilings with minimum recent windows. It
+  moves only complete older entries into newest-first archives without duplication.
+- Session briefs include the two newest decisions by default. Full records remain on disk and queried
+  archives can be recalled without injecting years of history into every session.
+- Dirty-worktree fingerprints use Git metadata plus one blob hash per changed file instead of placing
+  full binary diffs in memory.
+- Stale marker cleanup also removes abandoned atomic-write temporary marker files.
+
 ## [2.5.1] - 2026-10-08
 
 ### Fixed

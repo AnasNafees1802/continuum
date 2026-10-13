@@ -12,5 +12,5 @@ _None._
 - [ ] Define the project goal in `STATE.md`.
 
 ## ✔️ Done
-<!-- Append completed items with a date. Newest on top. Trim old ones occasionally. -->
+<!-- Append completed items with a date. Newest on top. `continuum compact` archives older items. -->
 - [x] {{DATE}} — Continuum context ledger initialized.

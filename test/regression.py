@@ -128,6 +128,7 @@ class MCP(Sandbox):
     def test_bad_arguments_and_unknown_tools_are_errors(self):
         for name, args in [("continuum_remember", {}), ("continuum_remember", {"text": " "}),
                            ("continuum_remember", {"text": 5}), ("continuum_remember", []),
+                           ("continuum_catchup", {"query": "x" * 1025}),
                            ("continuum_import", {"from": "invalid"}), ("unknown", {})]:
             with self.subTest(name=name, args=args):
                 self.assertTrue(self.call(name, args)["isError"])
@@ -160,6 +161,16 @@ class MCP(Sandbox):
         self.ledger()
         (self.root / '.aicontext/STATE.md').write_text('x' * (1024 * 1024 + 1))
         self.assertIn('error', self.rpc('resources/read', {'uri': 'continuum://state'}))
+
+    def test_catchup_query_retrieves_archived_context(self):
+        self.ledger()
+        archive = self.root / '.aicontext/archive'
+        archive.mkdir()
+        (archive / 'DECISIONS-2023.md').write_text(
+            '## 2023-01-01 - invoice locking\nINVOICE_LOCK_SENTINEL\n', encoding='utf-8')
+        result = self.call('continuum_catchup', {'query': 'invoice locking'})
+        self.assertFalse(result['isError'])
+        self.assertIn('INVOICE_LOCK_SENTINEL', result['content'][0]['text'])
 
 
 class InstallerChecks:
@@ -293,6 +304,121 @@ class HelperChecks:
         self.assertLess(len(result.stdout), 24000)
         self.assertIn('Context truncated', result.stdout)
         self.assertIn('TASK_SENTINEL', result.stdout)
+
+    def test_query_focuses_memory_and_recalls_archived_history(self):
+        self.ledger()
+        self.helper('remember', 'Use the shared global convention')
+        self.helper('remember', 'Python services use pytest fixtures', '--scope', 'python')
+        self.helper('remember', 'Marketing pages use coral accents', '--scope', 'design')
+        archive = self.root / '.aicontext/archive'
+        archive.mkdir()
+        (archive / 'DECISIONS-2024.md').write_text(
+            '## 2024-02-03 - payments retry policy\nUse idempotency keys for payment retries.\n', encoding='utf-8')
+        spec = self.root / '.aicontext/spec/payments'
+        spec.mkdir(parents=True)
+        (spec / 'recovery.md').write_text(
+            '# Features\n\n## Payment recovery\nFEATURE_PAYMENT_SENTINEL handles retry failures.\n', encoding='utf-8')
+        result = self.helper('context', '--query', 'python payments retry failures')
+        self.assertIn('shared global convention', result.stdout)
+        self.assertIn('pytest fixtures', result.stdout)
+        self.assertNotIn('coral accents', result.stdout)
+        self.assertIn('payments retry policy', result.stdout)
+        self.assertIn('FEATURE_PAYMENT_SENTINEL', result.stdout)
+        self.assertIn('archive/DECISIONS-2024.md', result.stdout.replace('\\', '/'))
+
+    def test_query_stays_bounded_across_large_archive(self):
+        self.ledger()
+        archive = self.root / '.aicontext/archive'
+        archive.mkdir()
+        entries = []
+        for i in range(1500):
+            marker = 'GIANT_REPO_TARGET subsystem-orbit' if i == 731 else 'ordinary historical entry'
+            entries.append('## 2024-%04d - decision\n%s\n%s\n\n' % (i, marker, 'detail ' * 30))
+        (archive / 'DECISIONS-2024-01.md').write_text(''.join(entries), encoding='utf-8')
+        result = self.helper('context', '--query', 'subsystem-orbit GIANT_REPO_TARGET')
+        self.assertIn('GIANT_REPO_TARGET', result.stdout)
+        self.assertLess(len(result.stdout), 32000)
+
+    def test_large_binary_change_is_detected_with_small_marker(self):
+        self.ledger()
+        binary = self.root / 'asset.bin'
+        binary.write_bytes(b'a' * (2 * 1024 * 1024))
+        self.run_cmd(['git', 'add', 'asset.bin'])
+        self.run_cmd(['git', 'commit', '-qm', 'large fixture'])
+        self.helper('catch-up', data='{"session_id":"large"}')
+        marker = self.root / '.aicontext/.session/large.env'
+        self.assertLess(marker.stat().st_size, 1024)
+        binary.write_bytes(b'b' * (2 * 1024 * 1024))
+        os.utime(self.root / '.aicontext/STATE.md', (time.time() - 3600,) * 2)
+        self.assertEqual(json.loads(self.helper('guard', data='{"session_id":"large"}').stdout)['decision'], 'block')
+
+    def test_compact_bounds_active_files_without_losing_or_duplicating_entries(self):
+        self.ledger()
+        journal = '# Journal\n\n' + ''.join(
+            '## 2026-01-%03d - session\nJOURNAL_%03d\n\n' % (i, i) for i in range(40, 0, -1))
+        decisions = '# Decisions\n\n' + ''.join(
+            '## D%03d - choice\nDECISION_%03d\n\n' % (i, i) for i in range(130, 0, -1))
+        tasks = '# Tasks\n\n## In progress\n- current\n\n## Done\n' + ''.join(
+            '- [x] TASK_%03d\n' % i for i in range(80, 0, -1))
+        (self.root / '.aicontext/JOURNAL.md').write_text(journal, encoding='utf-8')
+        (self.root / '.aicontext/DECISIONS.md').write_text(decisions, encoding='utf-8')
+        (self.root / '.aicontext/TASKS.md').write_text(tasks, encoding='utf-8')
+        out = self.helper('compact').stdout
+        self.assertIn('20 journal, 30 decision, and 30 completed-task', out)
+        self.assertEqual((self.root / '.aicontext/JOURNAL.md').read_text().count('## 2026-'), 20)
+        self.assertEqual((self.root / '.aicontext/DECISIONS.md').read_text().count('## D'), 100)
+        self.assertEqual((self.root / '.aicontext/TASKS.md').read_text().count('- [x]'), 50)
+        archived = '\n'.join(p.read_text(encoding='utf-8') for p in (self.root / '.aicontext/archive').glob('*.md'))
+        for sentinel in ('JOURNAL_001', 'DECISION_001', 'TASK_001'):
+            self.assertEqual(archived.count(sentinel), 1)
+        self.assertIn('TASK_001', self.helper('context', '--query', 'TASK_001 completed').stdout)
+        journal_file = next((self.root / '.aicontext/archive').glob('JOURNAL-*.md'))
+        first_archive = journal_file.read_text(encoding='utf-8')
+        self.assertLess(first_archive.index('JOURNAL_020'), first_archive.index('JOURNAL_001'))
+        active_path = self.root / '.aicontext/JOURNAL.md'
+        active = active_path.read_text(encoding='utf-8')
+        additions = ''.join('## 2026-02-%03d - session\nJOURNAL_%03d\n\n' % (i, i) for i in range(45, 40, -1))
+        active_path.write_text(active.replace('# Journal\n\n', '# Journal\n\n' + additions), encoding='utf-8')
+        self.helper('compact')
+        second_archive = journal_file.read_text(encoding='utf-8')
+        self.assertLess(second_archive.index('JOURNAL_025'), second_archive.index('JOURNAL_020'))
+        self.assertEqual(second_archive.count('JOURNAL_020'), 1)
+        before = {p.name: p.read_bytes() for p in (self.root / '.aicontext/archive').glob('*.md')}
+        self.helper('compact')
+        after = {p.name: p.read_bytes() for p in (self.root / '.aicontext/archive').glob('*.md')}
+        self.assertEqual(after, before)
+
+    def test_compact_uses_byte_ceiling_without_splitting_entries(self):
+        self.ledger()
+        body = 'z' * 12000
+        journal = '# Journal\n\n' + ''.join(
+            '## Large %02d\nBYTE_ENTRY_%02d\n%s\n\n' % (i, i, body) for i in range(20, 0, -1))
+        path = self.root / '.aicontext/JOURNAL.md'
+        path.write_text(journal, encoding='utf-8')
+        self.helper('compact')
+        active = path.read_text(encoding='utf-8')
+        count = active.count('## Large')
+        self.assertGreaterEqual(count, 3)
+        self.assertLess(count, 20)
+        self.assertIn('BYTE_ENTRY_20', active)
+        archived = '\n'.join(p.read_text(encoding='utf-8') for p in (self.root / '.aicontext/archive').glob('JOURNAL-*.md'))
+        self.assertIn('BYTE_ENTRY_01', archived)
+        self.assertNotIn('BYTE_ENTRY_20', archived)
+
+    def test_doctor_reports_growth_and_compact_removes_stale_temp_markers(self):
+        self.ledger()
+        (self.root / '.aicontext/STATE.md').write_text('x' * 70000, encoding='utf-8')
+        marker_dir = self.root / '.aicontext/.session'
+        marker_dir.mkdir()
+        stale = marker_dir / 'abandoned.env.tmp.42'
+        stale.write_text('partial')
+        old = time.time() - 9 * 24 * 60 * 60
+        os.utime(stale, (old, old))
+        doctor = self.helper('doctor').stdout
+        self.assertIn('WARN STATE.md', doctor)
+        self.assertIn('stale session marker', doctor)
+        self.helper('compact')
+        self.assertFalse(stale.exists())
 
     def test_untracked_content_change_detected(self):
         self.ledger()

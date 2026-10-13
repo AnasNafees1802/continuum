@@ -15,10 +15,13 @@ Treat it the way you'd treat a careful teammate's handoff notes.
 Before responding to the user's first real request:
 1. Read **`.aicontext/STATE.md`** — the current state (what we're building, where we are, next steps).
 2. Skim the top **2–3 entries** of **`.aicontext/JOURNAL.md`** and the **`IN PROGRESS`** items in **`.aicontext/TASKS.md`**.
-3. (Optional) Check **`.aicontext/DECISIONS.md`** if you're about to touch an area with prior decisions.
-4. **Trust but verify** — if commits landed or the working tree changed since the ledger was last saved, reconcile `STATE.md` against `git log`/`git status` before you brief. A confidently-wrong catch-up is worse than none.
-5. **If the last session ended without a handoff** (usage-limit or crash cut-off), reconstruct it: on Claude Code run `continuum import` (rebuilds a draft from the session transcript); elsewhere reconstruct from `git log` + `git diff`. Fold the useful parts into `STATE.md`/`JOURNAL.md`.
-6. Give the user a short **catch-up** (3–5 lines): *where we are* and *the next step*. Then proceed.
+3. If the request names a subsystem, symbol, feature, or path, run
+   **`continuum context --query "<those concrete terms>"`**. Use its sourced matches from specs,
+   tasks, decisions, journals, and archives before editing.
+4. (Optional) Check **`.aicontext/DECISIONS.md`** directly if you're about to touch an area with prior decisions.
+5. **Trust but verify:** if commits landed or the working tree changed since the ledger was last saved, reconcile `STATE.md` against `git log`/`git status` before you brief. A confidently wrong catch-up is worse than none.
+6. **If the last session ended without a handoff** (usage-limit or crash cut-off), reconstruct it: on Claude Code run `continuum import` (rebuilds a draft from the session transcript); elsewhere reconstruct from `git log` + `git diff`. Fold the useful parts into `STATE.md`/`JOURNAL.md`.
+7. Give the user a short **catch-up** (3 to 5 lines): *where we are* and *the next step*. Then proceed.
 
 If `.aicontext/` is missing, this project hasn't been initialized — tell the user to run the Continuum installer.
 
@@ -56,7 +59,12 @@ per-project) does the mechanics — the model still writes the prose:
   agent's transcript (Claude Code, Codex, or Gemini) **and always appends a git-based view**, so it works
   on every platform — including a switch like Codex → Claude or Claude → Codex.
 - **`continuum status` / `doctor`** — drift/gap report and ledger/hook health check across all agents.
-- **`continuum compact`** — rotate old `JOURNAL.md` entries into `.aicontext/archive/` to bound token cost.
+- **`continuum compact`:** keep active history bounded and move complete older journal, decision,
+  and completed-task entries into `.aicontext/archive/`. Active limits are 20 journal entries or
+  128 KiB (minimum 3), 100 decisions or 512 KiB (minimum 10), and 50 completed tasks. Repeated runs
+  do not duplicate entries.
+- **`continuum context --query "<task, symbol, or path>"`:** retrieve matching current and archived
+  history with source paths, while keeping the default session brief small.
 
 Agents without a hook for a given moment still follow it manually via this protocol — the ledger is
 identical and portable either way. Native transcript parsing covers Claude/Codex/Gemini; Cursor and
@@ -66,7 +74,9 @@ Windsurf rely on the universal git-based reconstruction.
 
 ## Rules of the ledger
 - **`STATE.md`** is *living* — overwrite its sections to stay current. It should never be stale.
-- **`DECISIONS.md`** and **`JOURNAL.md`** are *append-only* — newest on top, never rewrite history. Supersede, don't delete.
+- **`DECISIONS.md`** and **`JOURNAL.md`** receive new entries at the top. Never edit old facts to
+  change history; supersede them. `continuum compact` may move complete old entries into append-only
+  archive files, preserving the exact text.
 - Get real timestamps from the shell (`date` / `Get-Date`), not from memory.
 - Write for an agent who knows *nothing* about this session. Be concrete: file paths, command names, exact next step.
 - Keep it tight. This is a briefing, not a transcript. The agent's native history still holds the verbatim log.

@@ -11,7 +11,8 @@
 #   import [--from auto|git|claude|codex|gemini]  reconstruct a missed handoff (+ always a git view)
 #   save [--agent NAME] [--verify]     stamp manifest.json at end of a handoff (optionally verify first)
 #   verify [--set "<cmd>"]             run the project's verify command; ground STATE against pass/fail
-#   compact                            rotate old JOURNAL entries into .aicontext/archive/
+#   compact                            bound active history; archive complete old entries
+#   context [--query TEXT]             bounded brief + matching current/archived history
 #   status | doctor                    health + cross-agent drift/gap report
 #   remember "<text>" [--scope <area>] [--source user|agent]  add a cross-project global memory
 #   forget <id|text>                   remove a global memory
@@ -91,12 +92,15 @@ git_branch(){ git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "";
 git_dirty_sum() {
   {
     git -C "$ROOT" status --porcelain -- . ':(exclude).aicontext' 2>/dev/null
-    git -C "$ROOT" diff --no-ext-diff --no-textconv --binary -- . ':(exclude).aicontext' 2>/dev/null
-    git -C "$ROOT" diff --cached --no-ext-diff --no-textconv --binary -- . ':(exclude).aicontext' 2>/dev/null
-    git -C "$ROOT" ls-files --others --exclude-standard -z -- . ':(exclude).aicontext' 2>/dev/null |
-      while IFS= read -r -d '' f; do
+    git -C "$ROOT" diff --raw --no-abbrev --no-ext-diff --no-textconv -- . ':(exclude).aicontext' 2>/dev/null
+    git -C "$ROOT" diff --cached --raw --no-abbrev --no-ext-diff --no-textconv -- . ':(exclude).aicontext' 2>/dev/null
+    {
+      git -C "$ROOT" diff --name-only -z --no-ext-diff --no-textconv -- . ':(exclude).aicontext' 2>/dev/null
+      git -C "$ROOT" ls-files --others --exclude-standard -z -- . ':(exclude).aicontext' 2>/dev/null
+    } | while IFS= read -r -d '' f; do
         printf '%s\0' "$f"
-        git -C "$ROOT" hash-object --no-filters -- "$f" 2>/dev/null
+        if [ -f "$ROOT/$f" ]; then git -C "$ROOT" hash-object --no-filters -- "$f" 2>/dev/null
+        else printf 'DELETED\n'; fi
       done
   } | tr -d '\r' | git hash-object --stdin
 }
@@ -218,13 +222,26 @@ gap_detected() {
 # global memory — the user's durable, cross-project preferences (injected everywhere)
 # ---------------------------------------------------------------------------
 build_memory_block() {
+  local query="${1:-}"
   local mf; mf="$(mem_file)"; [ -f "$mf" ] || return 0
   local lines; lines="$(grep '^- ' "$mf" 2>/dev/null)"; [ -z "$lines" ] && return 0
   echo "----- GLOBAL MEMORY (the user's durable, cross-project preferences - apply them here) -----"
   # line format: "- <id> | <scope> | <src> | <date> | <text>"  ->  render "- [scope] text"
-  printf '%s\n' "$lines" | while IFS='|' read -r _id scope _src _date text; do
-    printf -- '- [%s] %s\n' "$(printf '%s' "$scope" | sed 's/^ *//; s/ *$//')" "$(printf '%s' "$text" | sed 's/^ *//; s/ *$//')"
-  done | bound_context 4000 'continuum memory'
+  printf '%s\n' "$lines" | awk -F'|' -v q="$query" '
+    function stop(w) { return index(" about after again also and are before but for from have into not the this that then with your ", " " w " ")>0 }
+    BEGIN { q=tolower(q); n=split(q,a,/[^a-z0-9_.\/-]+/) }
+    {
+      scope=$2; text=$5; for(k=6;k<=NF;k++) text=text "|" $k
+      gsub(/^ +| +$/,"",scope); gsub(/^ +| +$/,"",text)
+      include=(q=="" || scope=="global"); hay=tolower(scope " " text); matches=0; terms=0; scope_match=0
+      if (!include) {
+        for(i=1;i<=n;i++) if(length(a[i])>=3 && !stop(a[i])) { terms++; if(a[i]==tolower(scope)) scope_match=1; if(index(hay,a[i])) matches++ }
+        required=(terms>1 ? 2 : 1); include=(scope_match || matches>=required)
+      }
+      if(include) print "- [" scope "] " text; else omitted++
+    }
+    END { if(omitted) print "[" omitted " unrelated scoped preference(s) omitted; run '\''continuum memory'\'' for all.]" }
+  ' | bound_context 4000 'continuum memory'
   echo "(Apply these across every project. When the user states a NEW durable, cross-project preference - a like/dislike, a default tool, a naming convention - capture it with the CONTINUUM CLI shown at the top of this context, appending:  remember \"<preference>\" [--scope <area>]. Ask first before storing anything sensitive; do not store project secrets.)"
 }
 
@@ -236,7 +253,37 @@ bound_context() {
 # ---------------------------------------------------------------------------
 # catch-up (unified JSON additionalContext for every platform's hook)
 # ---------------------------------------------------------------------------
+relevant_history() {
+  local query="$1"; shift
+  awk -v q="$query" -v root="$ROOT/" '
+    function stop(w) { return index(" about after again also and are before but for from have into not the this that then with your ", " " w " ")>0 }
+    BEGIN { q=tolower(q); nt=split(q,t,/[^a-z0-9_.\/-]+/) }
+    function finish(   low,s,i,key) {
+      if(block=="") return
+      low=tolower(block); s=0
+      for(i=1;i<=nt;i++) if(length(t[i])>=3 && !stop(t[i]) && index(low,t[i])) s++
+      if(s>0) { key=block; if(!seen[key]++) { count++; body[count]=block; src[count]=FILENAME; score[count]=s } }
+      block=""
+    }
+    /^## / { finish(); block=$0 "\n"; next }
+    block!="" { block=block $0 "\n" }
+    END {
+      finish()
+      if(count==0) { print "No journal or decision entry matched query: " q; exit }
+      for(pick=1;pick<=5;pick++) {
+        best=0
+        for(i=1;i<=count;i++) if(!used[i] && (best==0 || score[i]>score[best])) best=i
+        if(best==0) break
+        used[best]=1; path=src[best]; if(index(path,root)==1) path=substr(path,length(root)+1)
+        print "[source: " path "; keyword score: " score[best] "]"
+        printf "%s\n", body[best]
+      }
+    }
+  ' "$@" 2>/dev/null | bound_context 8000 '.aicontext history and archive files'
+}
+
 build_catchup_body() {
+  local query="${1:-}"
   echo "Continuum session context - give the user a 3-5 line catch-up from this before doing anything else."
   local drift gapf="" vf
   drift="$(drift_line)"; gap_detected && gapf=1; vf="$(verify_line)"
@@ -261,6 +308,21 @@ build_catchup_body() {
   echo
   echo "----- TASKS.md: In progress -----"
   awk '/^## .*[Ii]n progress/{f=1;next} /^## /{f=0} f' "$ROOT/.aicontext/TASKS.md" 2>/dev/null | bound_context 3000 '.aicontext/TASKS.md'
+  echo
+  echo "----- DECISIONS.md (newest entries) -----"
+  awk 'BEGIN{c=0} /^## /{c++} c>0&&c<=2{print} c>2{exit}' "$ROOT/.aicontext/DECISIONS.md" 2>/dev/null | bound_context 4000 '.aicontext/DECISIONS.md'
+  if [ -n "$query" ]; then
+    echo
+    echo "----- RELEVANT HISTORY (query: $query) -----"
+    local history=("$ROOT/.aicontext/DECISIONS.md" "$ROOT/.aicontext/JOURNAL.md" "$ROOT/.aicontext/TASKS.md") f
+    if [ -d "$ROOT/.aicontext/spec" ]; then
+      while IFS= read -r f; do history+=("$f"); done < <(find "$ROOT/.aicontext/spec" -type f -name '*.md' -print 2>/dev/null | sort)
+    fi
+    if [ -d "$ROOT/.aicontext/archive" ]; then
+      while IFS= read -r f; do history+=("$f"); done < <(find "$ROOT/.aicontext/archive" -type f -name '*.md' -print 2>/dev/null | sort -r)
+    fi
+    relevant_history "$query" "${history[@]}"
+  fi
   if ls "$ROOT/.aicontext/spec"/*.md >/dev/null 2>&1; then
     echo
     echo "SPEC: structured project context is available (features / data models / business rules / test cases / design tokens). Pull it when building a feature - run 'continuum spec' or call the continuum_spec MCP tool. Not dumped here to keep this brief."
@@ -393,25 +455,69 @@ PY
   cmd_compact --quiet
 }
 
+prepend_archive() { # $1=archive $2=new content
+  local archive="$1" content="$2" tmp="$1.tmp.$$"
+  cat "$content" > "$tmp" || return 1
+  printf '\n' >> "$tmp"
+  [ -f "$archive" ] && cat "$archive" >> "$tmp"
+  mv -f "$tmp" "$archive"
+}
+
+rotate_heading_file() { # $1=file $2=keep $3=max-bytes $4=min-keep $5=archive; prints removed count
+  local file="$1" keep="$2" max_bytes="$3" min_keep="$4" archive="$5" total keepf="$1.keep.$$" archf="$1.arch.$$"
+  [ -f "$file" ] || { echo 0; return 0; }
+  total="$(grep -c '^## ' "$file" 2>/dev/null || true)"; total="${total:-0}"
+  LC_ALL=C awk -v keep="$keep" -v max="$max_bytes" -v min="$min_keep" -v keepf="$keepf" -v archf="$archf" '
+    function finish( size) {
+      if(block=="") return
+      size=length(block)
+      if(!archiving && (kept<min || (kept<keep && bytes+size<=max))) {
+        printf "%s", block > keepf; bytes+=size; kept++
+      } else { archiving=1; printf "%s", block > archf; archived++ }
+      block=""
+    }
+    /^## / { finish(); block=$0 "\n"; next }
+    { if(block=="") { print > keepf; bytes+=length($0)+1 } else block=block $0 "\n" }
+    END { finish(); print archived+0 > COUNT }
+  ' COUNT="$file.count.$$" "$file" || return 1
+  local removed; removed="$(cat "$file.count.$$" 2>/dev/null || echo 0)"; rm -f "$file.count.$$"
+  [ "$removed" -eq 0 ] && { rm -f "$keepf" "$archf"; echo 0; return 0; }
+  prepend_archive "$archive" "$archf" || return 1
+  mv -f "$keepf" "$file"; rm -f "$archf"
+  echo "$removed"
+}
+
+rotate_done_tasks() { # $1=file $2=keep $3=archive; prints removed count
+  local file="$1" keep="$2" archive="$3" total keepf="$1.keep.$$" archf="$1.arch.$$"
+  [ -f "$file" ] || { echo 0; return 0; }
+  total="$(awk '/^## .*Done/{done=1;next} done && /^- \[[xX]\] /{n++} END{print n+0}' "$file")"
+  [ "$total" -le "$keep" ] && { echo 0; return 0; }
+  awk -v keep="$keep" -v keepf="$keepf" -v archf="$archf" '
+    /^## .*Done/{done=1}
+    done && /^- \[[xX]\] /{items++}
+    { if(done && items>keep) print > archf; else print > keepf }
+  ' "$file" || return 1
+  { printf '## Completed tasks\n'; cat "$archf"; } > "$archf.with-header" || return 1
+  mv -f "$archf.with-header" "$archf"
+  prepend_archive "$archive" "$archf" || return 1
+  mv -f "$keepf" "$file"; rm -f "$archf"
+  echo $((total-keep))
+}
+
 cmd_compact() {
   local quiet=0; [ "${1:-}" = "--quiet" ] && quiet=1
   local j="$ROOT/.aicontext/JOURNAL.md"; [ -f "$j" ] || return 0
-  local keep=20 total
-  total="$(grep -c '^## ' "$j" 2>/dev/null || echo 0)"
-  find "$(marker_dir)" -name '*.env' -type f -mtime +7 -delete 2>/dev/null || true
-  if [ "$total" -le "$keep" ]; then
-    [ "$quiet" = "0" ] && echo "continuum: JOURNAL has $total entries (<= $keep) — no rotation needed."
-    return 0
-  fi
-  local year archive; year="$(date +%Y)"; archive="$ROOT/.aicontext/archive"
+  local marker; marker="$(marker_dir)"
+  [ -d "$marker" ] && find "$marker" -type f \( -name '*.env' -o -name '*.env.tmp.*' \) -mtime +7 -delete 2>/dev/null || true
+  local period archive jr dr tr; period="$(date +%Y-%m)"; archive="$ROOT/.aicontext/archive"
   mkdir -p "$archive"
-  awk -v keep="$keep" '
-    /^## /{c++}
-    { if (c==0 || c<=keep) print > KEEPF; else print > ARCHF }
-  ' KEEPF="$j.keep" ARCHF="$j.arch" "$j"
-  cat "$j.arch" >> "$archive/JOURNAL-$year.md" 2>/dev/null || cat "$j.arch" > "$archive/JOURNAL-$year.md"
-  mv "$j.keep" "$j"; rm -f "$j.arch"
-  [ "$quiet" = "0" ] && echo "continuum: rotated old JOURNAL entries into archive/JOURNAL-$year.md (kept newest $keep)."
+  jr="$(rotate_heading_file "$j" 20 131072 3 "$archive/JOURNAL-$period.md")" || return 1
+  dr="$(rotate_heading_file "$ROOT/.aicontext/DECISIONS.md" 100 524288 10 "$archive/DECISIONS-$period.md")" || return 1
+  tr="$(rotate_done_tasks "$ROOT/.aicontext/TASKS.md" 50 "$archive/TASKS-DONE-$period.md")" || return 1
+  if [ "$quiet" = "0" ]; then
+    if [ $((jr+dr+tr)) -eq 0 ]; then echo "continuum: active ledger is within limits - no rotation needed."
+    else echo "continuum: archived $jr journal, $dr decision, and $tr completed-task entries (active limits: 20/100/50; journal 128 KiB; decisions 512 KiB)."; fi
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -615,6 +721,18 @@ cmd_doctor() {
     if [ -f "$ROOT/.aicontext/$f" ]; then echo "  ok $f"; else echo "  x  $f MISSING"; ok=0; fi
   done
   if have jq; then jq empty "$ROOT/.aicontext/manifest.json" 2>/dev/null && echo "  ok manifest.json parses" || { echo "  x  manifest.json invalid JSON"; ok=0; }; fi
+  echo "  active ledger size:"
+  local spec bytes label stale mem_count limit f
+  for spec in 'STATE.md:65536' 'TASKS.md:131072' 'DECISIONS.md:524288' 'JOURNAL.md:131072'; do
+    f="${spec%%:*}"; limit="${spec##*:}"; [ -f "$ROOT/.aicontext/$f" ] || continue
+    bytes="$(wc -c < "$ROOT/.aicontext/$f" | tr -d ' ')"; label=ok; [ "$bytes" -gt "$limit" ] && label=WARN
+    echo "    $label $f = $bytes bytes"
+  done
+  stale=0
+  if [ -d "$(marker_dir)" ]; then stale="$(find "$(marker_dir)" -type f \( -name '*.env' -o -name '*.env.tmp.*' \) -mtime +7 -print 2>/dev/null | wc -l | tr -d ' ')"; fi
+  [ "$stale" -gt 0 ] && echo "    WARN $stale stale session marker(s); run 'continuum compact' to remove them."
+  mem_count=0; [ -f "$(mem_file)" ] && mem_count="$(grep -c '^- ' "$(mem_file)" 2>/dev/null || true)"; mem_count="${mem_count:-0}"
+  [ "$mem_count" -gt 50 ] && echo "    WARN global memory has $mem_count entries; use 'context --query <work>' for focused delivery."
   echo "  hooks wired in:"
   local any=0
   for s in \
@@ -688,10 +806,14 @@ cmd_memory() {
 # context: the plain catch-up body (global memory + project ledger view), with NO hook JSON wrapper,
 # NO stdin, NO session marker, NO auto-update. Single source of truth for the MCP server + manual use.
 cmd_context() {
-  local mblock; mblock="$(build_memory_block)"
+  local query=""
+  while [ $# -gt 0 ]; do case "$1" in --query) query="${2:-}"; shift 2;; *) shift;; esac; done
+  query="$(printf '%s' "$query" | tr '\r\n\t' '   ' | sed 's/  */ /g; s/^ *//; s/ *$//')"
+  [ "${#query}" -gt 1024 ] && { echo 'continuum: context query exceeds 1024 characters' >&2; return 1; }
+  local mblock; mblock="$(build_memory_block "$query")"
   [ -n "$mblock" ] && printf '%s\n\n' "$mblock"
   if [ -n "$ROOT" ]; then
-    build_catchup_body
+    build_catchup_body "$query"
   elif [ -z "$mblock" ]; then
     echo "continuum: no .aicontext/ ledger here and no global memory yet."
   fi
@@ -837,7 +959,7 @@ case "$CMD" in
   compact)    cmd_compact "$@" ;;
   import)     cmd_import "$@" ;;
   status)     cmd_status ;;
-  context)    cmd_context ;;
+  context)    cmd_context "$@" ;;
   spec)       cmd_spec "$@" ;;
   doctor)     cmd_doctor ;;
   remember)   cmd_remember "$@" ;;

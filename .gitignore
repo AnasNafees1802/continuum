@@ -2,6 +2,8 @@
 .DS_Store
 Thumbs.db
 *.swp
+__pycache__/
+*.pyc
 
 # sed backup files from installers
 *.bak

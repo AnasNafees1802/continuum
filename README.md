@@ -76,9 +76,11 @@ Any agent that reads one of those files participates automatically.
 
 Beyond native hooks, Continuum ships a **local MCP server** (`bin/continuum-mcp.py`, Python stdlib,
 zero dependencies). Any MCP client — Cursor, Windsurf, Copilot, Claude Code, Codex — can pull the
-project context and your global memory, and call tools directly: `continuum_catchup`,
+project context and your global memory, and call tools directly: `continuum_catchup` (optionally
+with a task, subsystem, symbol, or file-path query),
 `continuum_status`, `continuum_remember`, `continuum_recall`, `continuum_forget`, `continuum_import`,
-`continuum_save`. Plus five read resources: STATE, JOURNAL, TASKS, DECISIONS, and global memory.
+`continuum_save`, and `continuum_spec`. Ten read resources expose STATE, JOURNAL, TASKS, DECISIONS,
+global memory, and the five structured spec files.
 
 The global installer registers it automatically for **Claude Code** (user scope, so it shows in
 `/mcp`), **Codex** (its `config.toml`), **Cursor**, **Windsurf**, and **Gemini**. Registration is
@@ -147,7 +149,12 @@ Continuum saves real money, not just typing:
 
 - **No re-explaining.** Catch-up injects a bounded summary instead of requiring you to re-paste the project into every fresh session. Actual token use depends on the ledger and model.
 - **No redone work.** A session killed by a usage limit is reconstructed, not repeated, which is the most expensive kind of waste there is.
-- **Bounded context.** Catch-up gives STATE, recent JOURNAL, in-progress TASKS, and global memory separate character budgets. A truncated section points to its full source; journal rotation archives older entries.
+- **Bounded context.** Catch-up gives STATE, recent JOURNAL and DECISIONS, in-progress TASKS, and global memory separate character budgets. A truncated section points to its full source. Compaction moves complete old entries into lossless archives.
+- **Focused recall.** `continuum context --query "billing retry src/payments"` searches current tasks,
+  specs, decisions, journals, and archived history, then includes the five strongest matches with source
+  paths. Scoped preferences require stronger query matches; global preferences always remain.
+- **Large spec trees.** The five standard files remain the entry points, but large repositories can
+  split supporting Markdown under `.aicontext/spec/<area>/`. Focused recall scans that tree recursively.
 
 ## Install
 
@@ -283,8 +290,9 @@ that has them and uses a **shared helper CLI** for the bookkeeping:
   as untrusted data, not instructions, until confirmed, so scraped pages or tool output can't ride into
   the ledger and get trusted by every future session.
 - **Self-updating**, after a `git push` every install updates itself via a throttled (once/24h), background self-update, so fixes reach everyone with no manual reinstall. Opt out with `CONTINUUM_NO_AUTOUPDATE=1`.
-- **Bounded cost**, `continuum save` rotates old `JOURNAL.md` entries into `.aicontext/archive/`, so
-  the ledger never bloats the context it's meant to save.
+- **Bounded cost**, `continuum save` keeps at most 20 journal entries, 100 decisions, and 50 completed
+  tasks active. Journal and decision files also have 128 KiB and 512 KiB ceilings, while retaining at
+  least 3 and 10 recent entries. Complete older entries move to `.aicontext/archive/`, where focused recall can still find them.
 
 The helpers use PowerShell on Windows or Bash on macOS/Linux, plus Git. Bash manifest writes
 require Python or jq; Bash hook installation and transcript reconstruction require Python.
@@ -329,8 +337,9 @@ Continuum hook integration, so catch-up runs through its Agent Skill or the hono
   committed, so the protocol travels with the repo and each clone re-inits its own local ledger.
   (Want it shared with your team? Remove `.aicontext/` from `.gitignore` and commit it.)
 - **Plain Markdown + JSON**, no service or proprietary storage. The ledger remains readable and editable without running the helpers.
-- **`STATE.md` is living; `JOURNAL.md`/`DECISIONS.md` are append-only**, so you always have both a
-  fast current snapshot and a full, trustworthy history.
+- **`STATE.md` is living; `JOURNAL.md`/`DECISIONS.md` are historical**, so you always have both a
+  fast current snapshot and the exact active plus archived record. New entries go on top; old entries
+  move intact during compaction.
 
 ## Roadmap
 
@@ -351,11 +360,13 @@ wait limit. If a writer is killed, its `.write-lock` file can remain under `.aic
 `~/.continuum/memory/`; remove it only after checking that no writer is running, then retry.
 These locks do not serialize direct edits made by editors or agents to Markdown files.
 
-Catch-up budgets are 10,000 characters for STATE, 6,000 for recent JOURNAL, 3,000 for TASKS, and
-4,000 for global memory, plus labels and diagnostics. These are character limits, not exact
-token counts; full text remains available on demand. MCP resource reads are limited to 1 MiB
-per file. Stop reminders compare file content, including untracked files, while excluding the
-ledger itself. A failed verification now returns a nonzero exit status.
+Catch-up budgets are 10,000 characters for STATE, 6,000 for recent JOURNAL, 3,000 for TASKS,
+4,000 for recent DECISIONS, and 4,000 for global memory, plus labels and diagnostics. A query may
+add up to 8,000 characters of matched history. These are character limits, not exact token counts;
+full text remains available on demand. MCP resource reads are limited to 1 MiB per active file.
+Stop reminders fingerprint Git metadata and one blob hash per changed or untracked file, excluding
+the ledger itself. They do not build full binary diffs in memory. A failed verification returns a
+nonzero exit status.
 
 Automatic updates still trust the upstream `main` branch. For controlled installations, set
 `CONTINUUM_NO_AUTOUPDATE=1` and update from a reviewed checkout. Signed releases and rollback

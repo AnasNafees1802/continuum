@@ -110,8 +110,9 @@ def spec_file(root, name):
 # --- tools -----------------------------------------------------------------
 TOOLS = [
     {"name": "continuum_catchup",
-     "description": "Get the full session catch-up brief for THIS project: current STATE, recent JOURNAL entries, in-progress TASKS, any drift/gap/verify warnings, plus the user's durable global memory. Call at the start of a session before doing anything else.",
-     "inputSchema": {"type": "object", "properties": {}}},
+     "description": "Get a bounded session brief for THIS project: current STATE, recent JOURNAL and DECISIONS, in-progress TASKS, drift/gap/verify warnings, and durable global memory. Pass a query for deterministic retrieval from tasks, specs, decisions, journals, archives, and focused scoped memories.",
+     "inputSchema": {"type": "object", "properties": {
+         "query": {"type": "string", "maxLength": 1024, "description": "Optional task, subsystem, symbol, or file path used to retrieve relevant older context."}}}},
     {"name": "continuum_status",
      "description": "Health + cross-agent drift/gap report for the project ledger (last saved, sessions, branch, whether commits landed since the ledger was saved, and whether a prior session may have gone unsaved).",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -180,12 +181,19 @@ def call_tool(name, args):
         if key not in schema["properties"] or not isinstance(val, str):
             raise ToolError("continuum: invalid argument %r" % key)
         if len(val) > 8192: raise ToolError("continuum: argument exceeds 8192 characters")
+        max_length = schema["properties"][key].get("maxLength")
+        if max_length is not None and len(val) > max_length:
+            raise ToolError("continuum: argument %r exceeds %s characters" % (key, max_length))
         allowed = schema["properties"][key].get("enum")
         if allowed is not None and val not in allowed: raise ToolError("continuum: unsupported value for %s" % key)
     if name == "continuum_import" and args.get("from", "auto") not in ("auto", "git", "claude", "codex", "gemini"):
         raise ToolError("continuum: unsupported import source")
     if name == "continuum_catchup":
-        return run_helper(["context"])
+        argv = ["context"]
+        query = (args.get("query") or "").strip()
+        if query:
+            argv += ["--query", query]
+        return run_helper(argv)
     if name == "continuum_status":
         return run_helper(["status"])
     if name == "continuum_remember":

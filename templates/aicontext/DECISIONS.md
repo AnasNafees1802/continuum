@@ -1,8 +1,9 @@
 # 🧭 Decision Log
 
-> **Append-only.** Record technical/architectural decisions so a future agent (or human)
-> never has to re-litigate or reverse-engineer *why* something is the way it is.
-> Newest entries on top. Never delete an entry — supersede it with a new one.
+> Record technical/architectural decisions so a future agent (or human) never has to
+> reverse-engineer *why* something is the way it is. Newest entries go on top. Never alter an old
+> decision to change history; supersede it. `continuum compact` moves complete old entries into
+> `.aicontext/archive/` when the active file grows large.
 
 <!--
 Template for each entry:

@@ -84,7 +84,7 @@ then ok "guard: silent after a save even if the marker wasn't stamped (no false 
 { echo "# Session Journal"; echo; for i in $(seq 25 -1 1); do printf '## 2026-01-%02d 10:00 - a\nentry %d\n\n' "$i" "$i"; done; } > "$T/.aicontext/JOURNAL.md"
 bash "$CONT" compact >/dev/null 2>&1
 KEPT="$(grep -c '^## ' "$T/.aicontext/JOURNAL.md")"
-if [ "$KEPT" = "20" ] && [ -f "$T/.aicontext/archive/JOURNAL-2026.md" ]
+if [ "$KEPT" = "20" ] && compgen -G "$T/.aicontext/archive/JOURNAL-*.md" >/dev/null
 then ok "compact: kept 20 entries, archived the rest"; else bad "compact (kept=$KEPT)"; fi
 
 # 6. import --from git always produces a git view (universal floor)
