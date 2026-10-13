@@ -3,6 +3,13 @@
 All notable changes to Continuum are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.6.1] - 2026-10-13
+
+### Fixed
+- Project installers now use Git's own ignore matcher before adding machine-local paths. A parent
+  rule such as `/.claude/` no longer causes the narrower `.claude/settings.local.json` rule to be
+  appended on every otherwise idempotent install.
+
 ## [2.6.0] - 2026-10-13
 
 ### Added

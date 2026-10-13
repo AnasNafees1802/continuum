@@ -138,7 +138,9 @@ done
 echo "[5/5] .gitignore"
 GI="$TARGET/.gitignore"
 for line in '.aicontext/' '.claude/settings.local.json'; do
-  if [ -f "$GI" ] && grep -qxF "$line" "$GI"; then
+  if { git -C "$TARGET" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+       git -C "$TARGET" check-ignore -q --no-index -- "$line" 2>/dev/null; } ||
+     { [ -f "$GI" ] && grep -qxF "$line" "$GI"; }; then
     echo "  kept    $line already ignored"
   else
     printf '\n# Continuum (machine-local)\n%s\n' "$line" >> "$GI"

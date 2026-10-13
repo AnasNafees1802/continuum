@@ -170,7 +170,15 @@ Write-Host "[5/5] .gitignore" -ForegroundColor Cyan
 $gi = Join-Path $Target '.gitignore'
 $giLines = if (Test-Path -LiteralPath $gi) { Get-Content -LiteralPath $gi } else { @() }
 foreach ($line in @('.aicontext/', '.claude/settings.local.json')) {
-    if ($giLines -contains $line) {
+    $ignored = $false
+    try {
+        & git -C $Target rev-parse --is-inside-work-tree 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            & git -C $Target check-ignore -q --no-index -- $line 2>$null
+            $ignored = ($LASTEXITCODE -eq 0)
+        }
+    } catch {}
+    if ($ignored -or $giLines -contains $line) {
         Write-Step "kept    $line already ignored"
     }
     else {

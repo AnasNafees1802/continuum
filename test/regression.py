@@ -226,6 +226,14 @@ class InstallerChecks:
         self.assertTrue((skill.parent / 'bin/continuum.ps1').is_file())
         self.assertTrue((skill.parent / 'bin/continuum.sh').is_file())
 
+    def test_project_install_respects_parent_gitignore_rule(self):
+        self.run_cmd(['git', 'init', '-q'])
+        ignore = self.root / '.gitignore'
+        original = '/.aicontext/\n/.claude/\n'
+        ignore.write_text(original, encoding='utf-8')
+        self.install(project=True)
+        self.assertEqual(ignore.read_text(encoding='utf-8'), original)
+
 
 class HelperChecks:
     def command(self):
