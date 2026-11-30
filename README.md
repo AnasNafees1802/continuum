@@ -13,6 +13,10 @@
   <a href="LICENSE">MIT</a>
 </p>
 
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/AnasNafees1802/continuum"><img src="https://glama.ai/mcp/servers/AnasNafees1802/continuum/badges/score.svg" alt="continuum MCP server" /></a>
+</p>
+
 Switch from Codex to Claude to Antigravity, or come back tomorrow after hitting a usage limit -
 and your agent already knows *what you're building, where you are, and what's next.* No re-explaining.
 
